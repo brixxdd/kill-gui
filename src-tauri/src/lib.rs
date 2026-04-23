@@ -2,14 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::time::Duration;
 use tauri::{
-    menu::{Menu, MenuItem},
-    tray::{TrayIconBuilder, TrayIconEvent, MouseButton, MouseButtonState},
+    menu::{Menu, MenuItem, PredefinedMenuItem},
+    tray::TrayIconBuilder,
     Manager,
 };
 
-#[derive(Serialize, Deserialize, Debug, Clone)]
+#[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub struct PortInfo {
     pub port: u16,
     pub pid: u32,
@@ -31,25 +31,53 @@ fn is_dev_port(port: u16) -> bool {
     )
 }
 
-#[tauri::command]
-fn get_ports() -> Vec<PortInfo> {
+fn fetch_ports() -> Vec<PortInfo> {
     let mut ports = Vec::new();
 
-    if let Ok(content) = std::fs::read_to_string("/proc/net/tcp") {
-        for line in content.lines().skip(1) {
+    if let Ok(output) = std::process::Command::new("ss").arg("-tlnp").output() {
+        for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
             let parts: Vec<&str> = line.split_whitespace().collect();
             if parts.len() >= 4 {
-                if let Ok(state_val) = u8::from_str_radix(parts[3], 16) {
-                    if state_val == 0x0A {
-                        if let Some(col) = parts[1].find(':') {
-                            if let Ok(port) = u16::from_str_radix(&parts[1][col + 1..], 16) {
-                                if port > 0 && is_dev_port(port) {
+                if let Some(addr) = parts.get(3) {
+                    if let Some(col) = addr.rfind(':') {
+                        if let Ok(port) = addr[col + 1..].parse::<u16>() {
+                            if is_dev_port(port) {
+                                let mut pid = 0u32;
+                                let mut name = format!("Port {}", port);
+                                
+                                if let Some(last) = parts.last() {
+                                    if last.starts_with("users:((") {
+                                        let s = *last;
+                                        if let Some(quote_start) = s.find('"') {
+                                            if let Some(quote_end) = s[quote_start+1..].find('"') {
+                                                let p_name = &s[quote_start+1..quote_start+1+quote_end];
+                                                name = p_name.to_string();
+                                                
+                                                if name.starts_with("node") { name = "node".to_string(); }
+                                                else if name.starts_with("python") { name = "python".to_string(); }
+                                                else if name.starts_with("npm") { name = "npm".to_string(); }
+                                                else if name.starts_with("java") { name = "java".to_string(); }
+                                            }
+                                        }
+                                        
+                                        if let Some(p) = s.find("pid=") {
+                                            let pid_str = &s[p + 4..];
+                                            if let Some(end) = pid_str.find(|c: char| !c.is_ascii_digit()) {
+                                                pid = pid_str[..end].parse().unwrap_or(0);
+                                            } else {
+                                                pid = pid_str.parse().unwrap_or(0);
+                                            }
+                                        }
+                                    }
+                                }
+                                
+                                if !ports.iter().any(|x: &PortInfo| x.port == port) {
                                     ports.push(PortInfo {
                                         port,
-                                        pid: 0,
-                                        process_name: format!("Port {}", port),
-                                        address: format!("0.0.0.0:{}", port),
-                                        state: "LISTENING".to_string(),
+                                        pid,
+                                        process_name: name,
+                                        address: addr.to_string(),
+                                        state: parts[0].to_string(),
                                     });
                                 }
                             }
@@ -60,44 +88,13 @@ fn get_ports() -> Vec<PortInfo> {
         }
     }
 
-    if let Ok(output) = std::process::Command::new("ss").arg("-tlnp").output() {
-        for line in String::from_utf8_lossy(&output.stdout).lines().skip(1) {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 6 {
-                if let Some(addr) = parts.get(3) {
-                    if let Some(col) = addr.rfind(':') {
-                        if let Ok(port) = addr[col + 1..].parse::<u16>() {
-                            if is_dev_port(port) {
-                                let mut pid = 0u32;
-                                let mut name = format!("Port {}", port);
-                                if let Some(last) = parts.last() {
-                                    if let Some(p) = last.find("pid=") {
-                                        let s = &last[p + 4..];
-                                        if let Some(end) = s.find(|c: char| !c.is_ascii_digit()) {
-                                            pid = s[..end].parse().unwrap_or(0);
-                                        }
-                                        name = if last.contains("node") { "node".to_string() }
-                                            else if last.contains("python") { "python".to_string() }
-                                            else if last.contains("npm") { "npm".to_string() }
-                                            else if last.contains("java") { "java".to_string() }
-                                            else { format!("Port {}", port) };
-                                    }
-                                }
-                                if let Some(p) = ports.iter_mut().find(|x| x.port == port) {
-                                    p.pid = pid;
-                                    p.process_name = name;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
     ports.sort_by_key(|p| p.port);
-    ports.dedup_by(|a, b| a.port == b.port);
     ports
+}
+
+#[tauri::command]
+fn get_ports() -> Vec<PortInfo> {
+    fetch_ports()
 }
 
 #[tauri::command]
@@ -114,73 +111,103 @@ pub fn run() {
         .plugin(tauri_plugin_shell::init())
         .invoke_handler(tauri::generate_handler![get_ports, kill_port])
         .setup(|app| {
-            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let show = MenuItem::with_id(app, "show", "Show Window", true, None::<&str>)?;
-            let sep = MenuItem::with_id(app, "sep", "─────────────", false, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &sep, &quit])?;
-
-            // Configurar auto-ocultado al perder el foco
+            // Ocultar ventana principal inmediatamente (no la usaremos)
             if let Some(window) = app.get_webview_window("main") {
-                let window_clone = window.clone();
-                window.on_window_event(move |event| {
-                    if let tauri::WindowEvent::Focused(focused) = event {
-                        if !focused {
-                            let _ = window_clone.hide();
-                        }
-                    }
-                });
+                let _ = window.hide();
             }
 
-            let _tray = TrayIconBuilder::new()
+            let quit = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&quit])?;
+
+            let _tray = TrayIconBuilder::with_id("main_tray")
                 .icon(app.default_window_icon().unwrap().clone())
                 .menu(&menu)
                 .tooltip("Port Kill")
                 .on_menu_event(|app, event| {
                     match event.id.as_ref() {
                         "quit" => { app.exit(0); }
-                        "show" => {
-                            if let Some(window) = app.get_webview_window("main") {
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                        "kill_all" => {
+                            let ports = fetch_ports();
+                            for port in ports {
+                                if port.pid > 0 {
+                                    let _ = kill_port(port.pid);
+                                }
+                            }
+                        }
+                        id if id.starts_with("kill_") => {
+                            if let Ok(pid) = id["kill_".len()..].parse::<u32>() {
+                                let _ = kill_port(pid);
                             }
                         }
                         _ => {}
                     }
                 })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
-                        if let Some(window) = tray.app_handle().get_webview_window("main") {
-                            let is_visible = window.is_visible().unwrap_or(false);
-                            
-                            if is_visible {
-                                let _ = window.hide();
-                            } else {
-                                // Posicionar en la esquina superior derecha
-                                if let Ok(Some(monitor)) = window.current_monitor() {
-                                    let monitor_size = monitor.size();
-                                    let scale_factor = monitor.scale_factor();
-                                    
-                                    // Dimensiones lógicas: 400x500 (según tauri.conf.json)
-                                    let width_physical = 400.0 * scale_factor;
-                                    
-                                    let margin_x = 20.0 * scale_factor;
-                                    let margin_y = 10.0 * scale_factor; // Top panel in gnome is usually 27-32 logical px, so 10 margin is fine if we want it floating, or just under the bar
-                                    
-                                    // Alinear a la derecha
-                                    let x = (monitor_size.width as f64 - width_physical - margin_x) as i32;
-                                    // Alinear arriba, dejando espacio para la barra superior (ej: 40px * scale)
-                                    let y = (40.0 * scale_factor + margin_y) as i32;
-                                    
-                                    let _ = window.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(x, y)));
+                .build(app)?;
+
+            let app_handle = app.handle().clone();
+            
+            // Hilo en segundo plano para actualizar el menú dinámicamente
+            std::thread::spawn(move || {
+                let mut last_ports: Vec<PortInfo> = Vec::new();
+                let mut first_run = true;
+                
+                loop {
+                    let ports = fetch_ports();
+                    
+                    // Actualizar si es la primera vez o si hay cambios
+                    if first_run || ports != last_ports {
+                        first_run = false;
+                        last_ports = ports.clone();
+                        
+                        let mut items: Vec<Box<dyn tauri::menu::IsMenuItem<tauri::Wry>>> = Vec::new();
+                        
+                        if let Ok(kill_all) = MenuItem::with_id(&app_handle, "kill_all", "Kill All Processes", true, None::<&str>) {
+                            items.push(Box::new(kill_all));
+                        }
+                        
+                        if let Ok(sep) = PredefinedMenuItem::separator(&app_handle) {
+                            items.push(Box::new(sep));
+                        }
+                        
+                        let mut has_active = false;
+                        for port in &ports {
+                            if port.pid > 0 {
+                                has_active = true;
+                                let text = format!("Kill: Port {}: {} (PID: {})", port.port, port.process_name, port.pid);
+                                let id = format!("kill_{}", port.pid);
+                                if let Ok(item) = MenuItem::with_id(&app_handle, id, &text, true, None::<&str>) {
+                                    items.push(Box::new(item));
                                 }
-                                
-                                let _ = window.show();
-                                let _ = window.set_focus();
+                            }
+                        }
+                        
+                        if !has_active {
+                            if let Ok(empty) = MenuItem::with_id(&app_handle, "empty", "No active ports", false, None::<&str>) {
+                                items.push(Box::new(empty));
+                            }
+                        }
+                        
+                        if let Ok(sep) = PredefinedMenuItem::separator(&app_handle) {
+                            items.push(Box::new(sep));
+                        }
+                        
+                        if let Ok(quit) = MenuItem::with_id(&app_handle, "quit", "Quit", true, None::<&str>) {
+                            items.push(Box::new(quit));
+                        }
+                        
+                        let items_refs: Vec<&dyn tauri::menu::IsMenuItem<tauri::Wry>> = items.iter().map(|b| b.as_ref()).collect();
+                        
+                        if let Ok(new_menu) = Menu::with_items(&app_handle, &items_refs) {
+                            if let Some(tray) = app_handle.tray_by_id("main_tray") {
+                                let _ = tray.set_menu(Some(new_menu));
                             }
                         }
                     }
-                })
-                .build(app)?;
+                    
+                    std::thread::sleep(Duration::from_secs(2));
+                }
+            });
+
             Ok(())
         })
         .run(tauri::generate_context!())
