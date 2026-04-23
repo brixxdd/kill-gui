@@ -14,11 +14,15 @@
       {
         "title": "Port Kill GUI",
         "label": "main",
-        "width": 800,
-        "height": 600,
-        "resizable": true,
-        "center": true,
-        "visible": true
+        "width": 400,
+        "height": 500,
+        "resizable": false,
+        "center": false,
+        "visible": false,
+        "decorations": false,
+        "transparent": true,
+        "skipTaskbar": true,
+        "alwaysOnTop": true
       }
     ],
     "trayIcon": {

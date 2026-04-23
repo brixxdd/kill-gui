@@ -49,9 +49,9 @@ function App() {
 
   return (
     <div className="container">
-      <header>
-        <h1>Port Kill</h1>
-        <p>Monitor and manage your development ports</p>
+      <header data-tauri-drag-region>
+        <h1 data-tauri-drag-region>Port Kill</h1>
+        <p data-tauri-drag-region>Monitor and manage your development ports</p>
       </header>
 
       {loading ? (
